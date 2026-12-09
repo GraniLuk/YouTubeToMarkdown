@@ -198,6 +198,13 @@ Podcast:
       - "Oktagon Live"
     skip_shorts: true
 
+  - id: UCz4AQBIaQhgaOmJkLM6CY1w
+    name: FcBarca
+    language_code: pl
+    output_language: Polish
+    skip_shorts: true
+  
+
   - id: PLEwqJX3F70lnKvTDlQKNuo-yo7uLjjZi9
     name: Moja Playlista Podcastowa
     language_code: pl
