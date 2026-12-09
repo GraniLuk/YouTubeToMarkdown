@@ -189,10 +189,6 @@ News:
     skip_shorts: true
 
 Podcast:
-  - id: UCoXxgqIOTa8qCM7Hd7RiURw
-    name: Imponderabilia
-    language_code: pl
-    output_language: Polish
 
   - id: UCIfI7Yo22SMKp5PraztHM6w
     name: Kanal Sportowy
