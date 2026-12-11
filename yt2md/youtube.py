@@ -35,6 +35,33 @@ class RetryableError(Exception):
     pass
 
 
+# Last transcript failure per video_id: (is_retryable, reason)
+_last_transcript_failures: dict[str, tuple[bool, str]] = {}
+
+
+def _record_transcript_failure(
+    video_id: Optional[str], retryable: bool, reason: str
+) -> None:
+    """Record whether the most recent transcript failure for video_id is retryable."""
+    if video_id:
+        _last_transcript_failures[video_id] = (retryable, reason)
+
+
+def _clear_transcript_failure(video_id: Optional[str]) -> None:
+    """Clear any recorded transcript failure for video_id."""
+    if video_id:
+        _last_transcript_failures.pop(video_id, None)
+
+
+def get_last_transcript_failure(
+    video_id: Optional[str],
+) -> Optional[tuple[bool, str]]:
+    """Return (is_retryable, reason) for the last transcript failure of video_id, if any."""
+    if not video_id:
+        return None
+    return _last_transcript_failures.get(video_id)
+
+
 # Fallback-only mode state (activated after consecutive failures or IP blocks)
 _fallback_only_mode = False
 _consecutive_failures = 0
@@ -278,6 +305,7 @@ def _try_audio_fallback(
         transcript = extract_transcript_via_audio(video_url, language_code)
         if transcript:
             _reset_failure_counter()
+            _clear_transcript_failure(video_id)
             return transcript
         else:
             logger.error("Audio fallback returned no transcript")
@@ -286,6 +314,9 @@ def _try_audio_fallback(
         # Copyright/geo-block is permanent - add to index so we never retry
         logger.warning(
             f"Video is copyright/geo-blocked (permanent): {copyright_error}"
+        )
+        _record_transcript_failure(
+            video_id, False, f"Copyright/geo-blocked: {copyright_error}"
         )
         if video_id:
             try:
@@ -317,6 +348,9 @@ def _try_audio_fallback(
             # Permanent failure - add to index
             logger.error(
                 f"Audio fallback failed with permanent error: {str(fallback_error)}"
+            )
+            _record_transcript_failure(
+                video_id, False, f"Audio fallback failed: {fallback_error}"
             )
             if video_id:
                 try:
@@ -352,19 +386,49 @@ def get_youtube_transcript(
         logger.error(f"Failed to extract video ID from URL: {video_url}")
         return None
 
+    _clear_transcript_failure(video_id)
+
     # If in fallback-only mode, skip youtube-transcript-api entirely
     if _fallback_only_mode:
         logger.info(f"Fallback-only mode active. Using audio extraction for {video_id}")
         try:
-            return _try_audio_fallback(video_url, video_id, language_code)
-        except NewAndLongVideoError:
+            fallback_result = _try_audio_fallback(video_url, video_id, language_code)
+            if fallback_result is None and get_last_transcript_failure(video_id) is None:
+                _record_transcript_failure(
+                    video_id,
+                    True,
+                    "Fallback-only mode active and audio fallback returned no transcript",
+                )
+            return fallback_result
+        except NewAndLongVideoError as new_long_err:
             logger.info(
                 f"Skipping new and long video {video_id}, YouTube transcript expected later (not counting as failure)"
             )
+            _record_transcript_failure(
+                video_id,
+                True,
+                f"New and long video; transcript expected later: {new_long_err}",
+            )
             return None
-        except RetryableError:
+        except RetryableError as retry_err:
             logger.info(
                 f"Video {video_id} has retryable error, will retry on next run"
+            )
+            _record_transcript_failure(
+                video_id, True, f"Retryable audio download error: {retry_err}"
+            )
+            return None
+        except Exception as fallback_error:
+            if _is_live_or_upcoming_error(fallback_error):
+                logger.info(
+                    f"Skipping live/upcoming video {video_id}, will retry later (not counting as failure)"
+                )
+                _record_transcript_failure(
+                    video_id, True, f"Video is live or upcoming: {fallback_error}"
+                )
+                return None
+            _record_transcript_failure(
+                video_id, True, f"Fallback-only audio extraction error: {fallback_error}"
             )
             return None
 
@@ -425,6 +489,7 @@ def get_youtube_transcript(
 
             # Success! Reset failure counter
             _reset_failure_counter()
+            _clear_transcript_failure(video_id)
             return transcript
 
         except VideoUnavailable:
@@ -437,15 +502,23 @@ def get_youtube_transcript(
                 )
                 if fallback_result:
                     return fallback_result
-            except NewAndLongVideoError:
+            except NewAndLongVideoError as new_long_err:
                 logger.info(
                     f"Skipping new and long video {video_id}: YouTube transcript expected later (not counting as failure)"
                 )
+                _record_transcript_failure(
+                    video_id,
+                    True,
+                    f"New and long video; transcript expected later: {new_long_err}",
+                )
                 return None
-            except RetryableError:
+            except RetryableError as retry_err:
                 # Retryable error - don't index, will retry on next run
                 logger.info(
                     f"Video {video_id} has retryable error, will retry on next run"
+                )
+                _record_transcript_failure(
+                    video_id, True, f"Retryable audio download error: {retry_err}"
                 )
                 return None
             except Exception as fallback_error:
@@ -454,6 +527,9 @@ def get_youtube_transcript(
                     logger.info(
                         f"Skipping live/upcoming video {video_id}, will retry later (not counting as failure)"
                     )
+                    _record_transcript_failure(
+                        video_id, True, f"Video is live or upcoming: {fallback_error}"
+                    )
                     return None
                 # For other errors, continue to add to index below
 
@@ -461,6 +537,7 @@ def get_youtube_transcript(
             _increment_failure_counter()
 
             # Fallback failed, update index
+            _record_transcript_failure(video_id, False, "Video unavailable")
             if video_id:
                 try:
                     update_video_index(video_id, "VIDEO_UNAVAILABLE", False)
@@ -478,14 +555,22 @@ def get_youtube_transcript(
                 fallback_result = _try_audio_fallback(video_url, video_id, language_code)
                 if fallback_result:
                     return fallback_result
-            except NewAndLongVideoError:
+            except NewAndLongVideoError as new_long_err:
                 logger.info(
                     f"Skipping new and long video {video_id}: YouTube transcript expected later (not counting as failure)"
                 )
+                _record_transcript_failure(
+                    video_id,
+                    True,
+                    f"New and long video; transcript expected later: {new_long_err}",
+                )
                 return None
-            except RetryableError:
+            except RetryableError as retry_err:
                 logger.info(
                     f"Video {video_id} has retryable error, will retry on next run"
+                )
+                _record_transcript_failure(
+                    video_id, True, f"Retryable audio download error: {retry_err}"
                 )
                 return None
             except Exception as fallback_error:
@@ -493,9 +578,18 @@ def get_youtube_transcript(
                     logger.info(
                         f"Skipping live/upcoming video {video_id}, will retry later (not counting as failure)"
                     )
+                    _record_transcript_failure(
+                        video_id, True, f"Video is live or upcoming: {fallback_error}"
+                    )
                     return None
 
             _increment_failure_counter()
+            if get_last_transcript_failure(video_id) is None:
+                _record_transcript_failure(
+                    video_id,
+                    True,
+                    f"Transcript not available in language '{language_code}'",
+                )
             return None
 
         except TranscriptsDisabled:
@@ -521,15 +615,23 @@ def get_youtube_transcript(
                                 f"Failed to update video index: {str(index_error)}"
                             )
                     return fallback_result
-            except NewAndLongVideoError:
+            except NewAndLongVideoError as new_long_err:
                 logger.info(
                     f"Skipping new and long video {video_id}: YouTube transcript expected later (not counting as failure)"
                 )
+                _record_transcript_failure(
+                    video_id,
+                    True,
+                    f"New and long video; transcript expected later: {new_long_err}",
+                )
                 return None
-            except RetryableError:
+            except RetryableError as retry_err:
                 # Retryable error (e.g., 403, network) - don't index, will retry on next run
                 logger.info(
                     f"Video {video_id} has retryable error, will retry on next run"
+                )
+                _record_transcript_failure(
+                    video_id, True, f"Retryable audio download error: {retry_err}"
                 )
                 return None
             except Exception as fallback_error:
@@ -538,6 +640,9 @@ def get_youtube_transcript(
                     logger.info(
                         f"Skipping live/upcoming video {video_id}, will retry later (not counting as failure)"
                     )
+                    _record_transcript_failure(
+                        video_id, True, f"Video is live or upcoming: {fallback_error}"
+                    )
                     return None
                 # For other errors, continue to add to index below
 
@@ -545,6 +650,7 @@ def get_youtube_transcript(
             _increment_failure_counter()
 
             # Fallback failed, update index
+            _record_transcript_failure(video_id, False, "Transcripts disabled")
             if video_id:
                 try:
                     update_video_index(video_id, "TRANSCRIPTS_DISABLED", False)
@@ -578,15 +684,23 @@ def get_youtube_transcript(
                                 f"Failed to update video index: {str(index_error)}"
                             )
                     return fallback_result
-            except NewAndLongVideoError:
+            except NewAndLongVideoError as new_long_err:
                 logger.info(
                     f"Skipping new and long video {video_id}: YouTube transcript expected later (not counting as failure)"
                 )
+                _record_transcript_failure(
+                    video_id,
+                    True,
+                    f"New and long video; transcript expected later: {new_long_err}",
+                )
                 return None
-            except RetryableError:
+            except RetryableError as retry_err:
                 # Retryable error - don't index, will retry on next run
                 logger.info(
                     f"Video {video_id} has retryable error, will retry on next run"
+                )
+                _record_transcript_failure(
+                    video_id, True, f"Retryable audio download error: {retry_err}"
                 )
                 return None
             except Exception as fallback_error:
@@ -595,6 +709,9 @@ def get_youtube_transcript(
                     logger.info(
                         f"Skipping live/upcoming video {video_id}, will retry later (not counting as failure)"
                     )
+                    _record_transcript_failure(
+                        video_id, True, f"Video is live or upcoming: {fallback_error}"
+                    )
                     return None
                 # For other errors, continue to add to index below
 
@@ -602,6 +719,7 @@ def get_youtube_transcript(
             _increment_failure_counter()
 
             # Fallback failed, update index
+            _record_transcript_failure(video_id, False, "No transcript found")
             if video_id:
                 try:
                     update_video_index(video_id, "NO_TRANSCRIPT_FOUND", False)
@@ -618,26 +736,51 @@ def get_youtube_transcript(
                 logger.error(f"IP block detected for {video_url}: {str(e)}")
                 _activate_fallback_only_mode()
 
-                if video_id:
-                    try:
-                        update_video_index(video_id, "IP_BLOCKED", False)
-                    except Exception as index_error:
-                        logger.error(
-                            f"Failed to update video index: {str(index_error)}"
-                        )
-
-                # Try audio fallback immediately (no retry for IP blocks)
+                # Try audio fallback immediately (no retry for IP blocks, and do not
+                # permanently index IP_BLOCKED so retryable failures can be retried later)
                 try:
-                    return _try_audio_fallback(video_url, video_id, language_code)
-                except NewAndLongVideoError:
+                    fallback_result = _try_audio_fallback(
+                        video_url, video_id, language_code
+                    )
+                    if fallback_result:
+                        return fallback_result
+                    if get_last_transcript_failure(video_id) is None:
+                        _record_transcript_failure(
+                            video_id, True, f"YouTube IP blocked: {e}"
+                        )
+                    return None
+                except NewAndLongVideoError as new_long_err:
                     logger.info(
                         f"Skipping new and long video {video_id}: YouTube transcript expected later (not counting as failure)"
                     )
+                    _record_transcript_failure(
+                        video_id,
+                        True,
+                        f"IP blocked; new and long video skipped for later: {new_long_err}",
+                    )
                     return None
-                except RetryableError:
+                except RetryableError as retry_err:
                     # Even though IP is blocked, if audio fallback has retryable error, allow retry
                     logger.info(
                         "Audio fallback has retryable error, will retry on next run"
+                    )
+                    _record_transcript_failure(
+                        video_id, True, f"IP blocked; retryable audio error: {retry_err}"
+                    )
+                    return None
+                except Exception as fallback_error:
+                    if _is_live_or_upcoming_error(fallback_error):
+                        logger.info(
+                            f"Skipping live/upcoming video {video_id}, will retry later (not counting as failure)"
+                        )
+                        _record_transcript_failure(
+                            video_id, True, f"Video is live or upcoming: {fallback_error}"
+                        )
+                        return None
+                    _record_transcript_failure(
+                        video_id,
+                        True,
+                        f"IP blocked and audio fallback failed: {fallback_error}",
                     )
                     return None
 
@@ -660,9 +803,22 @@ def get_youtube_transcript(
                     )
                     if fallback_result:
                         return fallback_result
-                except NewAndLongVideoError:
+                except NewAndLongVideoError as new_long_err:
                     logger.info(
                         f"Skipping new and long video {video_id}: YouTube transcript expected later (not counting as failure)"
+                    )
+                    _record_transcript_failure(
+                        video_id,
+                        True,
+                        f"New and long video; transcript expected later: {new_long_err}",
+                    )
+                    return None
+                except RetryableError as retry_err:
+                    logger.info(
+                        f"Video {video_id} has retryable error, will retry on next run"
+                    )
+                    _record_transcript_failure(
+                        video_id, True, f"Retryable audio download error: {retry_err}"
                     )
                     return None
                 except Exception as fallback_error:
@@ -670,6 +826,9 @@ def get_youtube_transcript(
                     if _is_live_or_upcoming_error(fallback_error):
                         logger.info(
                             f"Skipping live/upcoming video {video_id}, will retry later (not counting as failure)"
+                        )
+                        _record_transcript_failure(
+                            video_id, True, f"Video is live or upcoming: {fallback_error}"
                         )
                         return None
                     # For other errors, don't add to index - allow retry next run
@@ -679,6 +838,10 @@ def get_youtube_transcript(
 
                 # Don't update index for unplayable videos - allow retry on next run
                 # Audio fallback may work later or video may become available
+                if get_last_transcript_failure(video_id) is None:
+                    _record_transcript_failure(
+                        video_id, True, f"Video unplayable: {reason}"
+                    )
                 return None
 
             # Handle other exceptions with retry
@@ -698,16 +861,50 @@ def get_youtube_transcript(
 
                 # Try audio fallback as last resort
                 try:
-                    return _try_audio_fallback(video_url, video_id, language_code)
-                except NewAndLongVideoError:
+                    fallback_result = _try_audio_fallback(
+                        video_url, video_id, language_code
+                    )
+                    if fallback_result:
+                        return fallback_result
+                    if get_last_transcript_failure(video_id) is None:
+                        _record_transcript_failure(
+                            video_id,
+                            True,
+                            f"Transcript extraction failed after {max_retries} attempts: {e}",
+                        )
+                    return None
+                except NewAndLongVideoError as new_long_err:
                     logger.info(
                         f"Skipping new and long video {video_id}: YouTube transcript expected later (not counting as failure)"
                     )
+                    _record_transcript_failure(
+                        video_id,
+                        True,
+                        f"New and long video; transcript expected later: {new_long_err}",
+                    )
                     return None
-                except RetryableError:
+                except RetryableError as retry_err:
                     # Retryable error - don't index, will retry on next run
                     logger.info(
                         "Audio fallback has retryable error, will retry on next run"
+                    )
+                    _record_transcript_failure(
+                        video_id, True, f"Retryable audio download error: {retry_err}"
+                    )
+                    return None
+                except Exception as fallback_error:
+                    if _is_live_or_upcoming_error(fallback_error):
+                        logger.info(
+                            f"Skipping live/upcoming video {video_id}, will retry later (not counting as failure)"
+                        )
+                        _record_transcript_failure(
+                            video_id, True, f"Video is live or upcoming: {fallback_error}"
+                        )
+                        return None
+                    _record_transcript_failure(
+                        video_id,
+                        True,
+                        f"Transcript extraction failed after {max_retries} attempts: {fallback_error}",
                     )
                     return None
 

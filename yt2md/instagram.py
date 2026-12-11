@@ -1122,6 +1122,24 @@ def get_instagram_transcript(
     except Exception as exc:
         logger.debug(f"Audio fallback extraction skipped/failed for {video_url}: {exc}")
 
+    # Validate that audio transcript contains meaningful speech
+    if audio_transcript:
+        try:
+            min_chars = int(
+                os.getenv(
+                    "MIN_AUDIO_TRANSCRIPT_CHARS",
+                    os.getenv("MIN_CHARS_FOR_SUMMARY", "50"),
+                )
+            )
+        except ValueError:
+            min_chars = 50
+
+        if len(audio_transcript.strip()) < min_chars:
+            logger.info(
+                f"Transkrypcja audio dla {video_url} zbyt krótka ({len(audio_transcript.strip())} znaków < {min_chars}), traktowanie jako brak mowy"
+            )
+            audio_transcript = None
+
     # Step 2: Fetch post caption/description
     post_caption = get_instagram_post_caption(video_url)
 

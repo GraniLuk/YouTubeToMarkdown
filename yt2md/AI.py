@@ -7,6 +7,15 @@ from yt2md.logger import get_logger
 logger = get_logger("AI")
 
 
+def _get_openrouter_api_key() -> str | None:
+    """Return configured OpenRouter API key, or None if unset/blank (fail-fast)."""
+    key = os.getenv("OPENROUTER_API_KEY")
+    if not key:
+        return None
+    stripped = key.strip()
+    return stripped or None
+
+
 def analyze_transcript_with_perplexity(
     transcript: str,
     api_key: str,
@@ -327,10 +336,15 @@ def analyze_transcript_by_length(
 
     # Process with primary model
     if primary and primary["provider"] == "openrouter":
-        openrouter_api_key = os.getenv("OPENROUTER_API_KEY")
+        openrouter_api_key = _get_openrouter_api_key()
         model_name = primary.get("model_name") or openrouter_model or get_model_name("openrouter", "primary", category)
 
-        if openrouter_api_key and model_name:
+        if not openrouter_api_key:
+            logger.info(
+                "OPENROUTER_API_KEY is unset/blank; skipping OpenRouter (fail-fast)."
+            )
+            primary_model_failed = True
+        elif model_name:
             logger.info(
                 f"Attempting to use OpenRouter model: {model_name} for category: {category} (primary)"
             )
@@ -355,7 +369,7 @@ def analyze_transcript_by_length(
                 primary_model_failed = True
         else:
             logger.warning(
-                "OpenRouter API key or model name not configured/found. Skipping OpenRouter."
+                "OpenRouter model name not configured/found. Skipping OpenRouter."
             )
             primary_model_failed = True
 
@@ -401,10 +415,14 @@ def analyze_transcript_by_length(
     # Process with fallback model if primary failed
     if primary_model_failed and fallback:
         if fallback["provider"] == "openrouter":
-            openrouter_api_key = os.getenv("OPENROUTER_API_KEY")
+            openrouter_api_key = _get_openrouter_api_key()
             model_name = openrouter_model or get_model_name("openrouter", "primary", category)
 
-            if openrouter_api_key and model_name:
+            if not openrouter_api_key:
+                logger.info(
+                    "OPENROUTER_API_KEY is unset/blank; skipping OpenRouter fallback (fail-fast)."
+                )
+            elif model_name:
                 logger.info(
                     f"Attempting to use OpenRouter model: {model_name} for category: {category} (fallback)"
                 )
@@ -432,7 +450,7 @@ def analyze_transcript_by_length(
                     )
             else:
                 logger.warning(
-                    "OpenRouter API key or model name not configured/found for fallback."
+                    "OpenRouter model name not configured/found for fallback."
                 )
 
         elif fallback["provider"] == "gemini" and not force_ollama:
@@ -454,9 +472,13 @@ def analyze_transcript_by_length(
 
             # If Gemini fallback also failed, try OpenRouter as last resort
             if not success:
-                openrouter_api_key = os.getenv("OPENROUTER_API_KEY")
+                openrouter_api_key = _get_openrouter_api_key()
                 or_model = openrouter_model or get_model_name("openrouter", "primary", category)
-                if openrouter_api_key and or_model:
+                if not openrouter_api_key:
+                    logger.info(
+                        "OPENROUTER_API_KEY is unset/blank; skipping OpenRouter last-resort fallback (fail-fast)."
+                    )
+                elif or_model:
                     logger.info(
                         f"Gemini fallback failed, attempting OpenRouter as last resort: {or_model}"
                     )
@@ -482,10 +504,10 @@ def analyze_transcript_by_length(
                         logger.error(
                             f"Error during OpenRouter last resort processing: {or_e}"
                         )
-            else:
-                logger.warning(
-                    "Gemini API key or model name not configured/found for fallback."
-                )
+                else:
+                    logger.warning(
+                        "OpenRouter model name not configured/found for last-resort fallback."
+                    )
 
         elif fallback["provider"] == "ollama" and not force_cloud and use_ollama:
             model_name = effective_ollama_model

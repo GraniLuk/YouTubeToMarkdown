@@ -284,11 +284,22 @@ class TestInstagramModule(unittest.TestCase):
     @patch("yt2md.instagram.get_instagram_post_caption")
     @patch("yt2md.instagram.extract_transcript_via_audio")
     def test_get_instagram_transcript(self, mock_audio, mock_caption):
-        mock_audio.return_value = "Oto transkrypcja mowy z rolki."
+        mock_audio.return_value = "Oto poprawna transkrypcja mowy z rolki mająca więcej niż pięćdziesiąt znaków."
         mock_caption.return_value = "Opis z Instagrama #trening"
 
         result = get_instagram_transcript("https://www.instagram.com/reel/DF2HwPvo1U5/", "pl")
-        self.assertIn("Oto transkrypcja mowy z rolki.", result)
+        self.assertIn("Oto poprawna transkrypcja mowy z rolki", result)
+        self.assertIn("Opis z Instagrama #trening", result)
+
+    @patch("yt2md.instagram.get_instagram_post_caption")
+    @patch("yt2md.instagram.extract_transcript_via_audio")
+    def test_get_instagram_transcript_short_audio_ignored(self, mock_audio, mock_caption):
+        mock_audio.return_value = "."
+        mock_caption.return_value = "Opis z Instagrama #trening"
+
+        result = get_instagram_transcript("https://www.instagram.com/reel/DF2HwPvo1U5/", "pl")
+        self.assertNotIn("Transkrypcja audio nagrania (Whisper)", result)
+        self.assertIn("[Treść opisu posta]:", result)
         self.assertIn("Opis z Instagrama #trening", result)
 
 

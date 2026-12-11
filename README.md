@@ -85,6 +85,14 @@ yt2md --podcast --url "https://www.youtube.com/playlist?list=PLxxxxxxxxxxxxxxxxx
 
 # Podcast Mode: Process a specific podcast playlist/channel by name from channels.yaml
 yt2md --podcast --channel "Moja Playlista"
+
+# Retry Mode: Reprocess only failed videos saved in retry_queue.json (skips channel/podcast scanning)
+yt2md --retry
+
+# Retry Mode: Go straight to OpenRouter or local Ollama on another machine (e.g. home PC)
+yt2md --retry --openrouter
+yt2md --retry --ollama
+yt2md --retry --category IT
 ```
 
 ### PowerShell Tab Completion
@@ -107,7 +115,7 @@ Make sure to set up your environment variables in a .env file:
 - `GEMINI_THINKING_LEVEL`: Gemini thinking level (default: `none`)
 - `OLLAMA_MODEL`: Ollama model name (default: `gemma4:26b`)
 - `OLLAMA_BASE_URL`: Ollama API base URL (default: `http://localhost:11434`)
-- `OPENROUTER_API_KEY`: API key for OpenRouter (optional fallback)
+- `OPENROUTER_API_KEY`: API key for OpenRouter (optional fallback; leave blank/unset on restricted networks to fail fast into `retry_queue.json`)
 - `OPENROUTER_MODEL`: OpenRouter model name (default: `nvidia/nemotron-3-ultra-550b-a55b:free`)
 - `OPENROUTER_BASE_URL`: OpenRouter endpoint URL (default: `https://openrouter.ai/api/v1/chat/completions`)
 - `PERPLEXITY_API_KEY`: Perplexity API key (optional fallback)
@@ -128,6 +136,16 @@ Gemini calls automatically retry transient failures (model overload, 503, 429, t
 - Fallback: If retries still fail with a 429 (rate limit) and Perplexity is configured, the system falls back to Perplexity.
 
 This behavior is intentionally not configurable to keep runtime predictable.
+
+### Retry Queue (`--retry`)
+
+When LLM summarization or a transient transcript extraction fails, `yt2md` automatically records the video metadata in `retry_queue.json` inside `SUMMARIES_PATH` (alongside `video_index.txt`), and caches already-extracted transcripts in `.retry_transcripts/<video_id>.txt`.
+
+This is designed for multi-PC setups synced via OneDrive (e.g., running at work where OpenRouter is blocked and retrying later at home):
+
+- Leave `OPENROUTER_API_KEY` blank/unset on a restricted machine so cloud fallback fails fast into `retry_queue.json`.
+- Run `yt2md --retry` (optionally with `--openrouter`, `--ollama`, `--category`, `--channel`, or `--kindle`) on another machine to process **only** the failed videos without scanning channels or podcasts.
+- Cached transcripts are reused automatically on `--retry` (pass `--auto-generated` to force re-fetching). Once a video succeeds, both its queue entry and cached transcript are removed immediately.
 
 ### Using Ollama
 

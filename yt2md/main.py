@@ -14,6 +14,7 @@ from yt2md.cli import parse_args, parse_categories  # Import parse_args directly
 from yt2md.file_operations import get_script_dir
 from yt2md.logger import get_logger, setup_logging
 from yt2md.reporting import display_video_processing_summary
+from yt2md.retry_queue import collect_videos_from_retry_queue
 from yt2md.video_collector import (
     collect_videos_from_all_channels,
     collect_videos_from_category,
@@ -79,8 +80,19 @@ def run_main(args):
     categories = parse_categories(args.category)
 
     try:
-        # Handle explicit podcast export mode
+        retry_mode = getattr(args, "retry", False)
         podcast_mode = getattr(args, "podcast", False)
+
+        if retry_mode and args.url:
+            logger.error(
+                "--retry cannot be combined with --url. Use either --retry or --url."
+            )
+            return
+        if retry_mode and podcast_mode:
+            logger.error("--retry cannot be combined with --podcast.")
+            return
+
+        # Handle explicit podcast export mode
         if podcast_mode:
             from yt2md.podcast import (
                 process_podcast_download,
@@ -114,7 +126,7 @@ def run_main(args):
                     return
 
         # Automatically check and process podcast subscriptions in standard run
-        elif not args.url and (not categories or "Podcast" in categories):
+        elif not args.url and not retry_mode and (not categories or "Podcast" in categories):
             try:
                 from yt2md.config import load_channels_by_category
                 podcast_channels = load_channels_by_category("Podcast")
@@ -138,7 +150,16 @@ def run_main(args):
                 logger.warning(f"Podcast subscription processing warning: {e}")
 
         # Collect videos based on command line arguments
-        if args.url:
+        if retry_mode:
+            videos_to_process = collect_videos_from_retry_queue(
+                categories=categories or None,
+                channel_name=args.channel,
+                skip_verification=args.skip_verification,
+            )
+            if not videos_to_process:
+                logger.info("Retry queue is empty — nothing to retry.")
+                return
+        elif args.url:
             from yt2md.youtube import is_playlist_url
             is_playlist = is_playlist_url(args.url)
 
@@ -207,6 +228,7 @@ def run_main(args):
             force_openrouter=getattr(args, "openrouter", False),
             openrouter_model=getattr(args, "openrouter_model", None),
             skip_summarize_shorts=getattr(args, "skip_summarize_shorts", False),
+            use_cached_transcript=retry_mode,
         )
 
         # Kindle single URL explicit send (even if below threshold)

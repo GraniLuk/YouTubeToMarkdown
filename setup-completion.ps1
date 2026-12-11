@@ -1,4 +1,4 @@
-# Setup Tab Completion for yt2md in PowerShell (Windows PowerShell 5.1 & PowerShell 7+)
+﻿# Setup Tab Completion for yt2md in PowerShell (Windows PowerShell 5.1 & PowerShell 7+)
 # Run this script to add yt2md parameter tab completion to your PowerShell profiles.
 
 $profiles = @(
@@ -14,10 +14,11 @@ Register-ArgumentCompleter -Native -CommandName yt2md -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
 
     $parameters = @(
-        '--days', '--category', '--url', '--language', '--channel',
+        '--days', '--min-days', '--category', '--url', '--language', '--channel',
         '--ollama', '--cloud', '--skip-verification', '--max-videos',
         '-v', '--verbose', '-q', '--quiet', '--kindle', '--auto-generated',
-        '--openrouter', '--openrouter-model', '--skip-summarize-shorts'
+        '--openrouter', '--openrouter-model', '--skip-summarize-shorts',
+        '--podcast', '--retry'
     )
 
     $categories = @('IT', 'Crypto', 'AI', 'Fitness', 'Trading', 'News')
