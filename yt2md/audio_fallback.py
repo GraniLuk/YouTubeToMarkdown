@@ -208,7 +208,26 @@ def extract_transcript_via_audio(
         transcript = _transcribe_whisper_local(audio_path, language_code)
 
         if transcript:
-            word_count = len(transcript.split())
+            try:
+                min_chars = int(
+                    os.getenv(
+                        "MIN_AUDIO_TRANSCRIPT_CHARS",
+                        os.getenv("MIN_CHARS_FOR_SUMMARY", "50"),
+                    )
+                )
+            except ValueError:
+                min_chars = 50
+
+            cleaned_text = transcript.strip()
+            char_count = len(cleaned_text)
+            word_count = len(cleaned_text.split())
+
+            if char_count < min_chars:
+                logger.info(
+                    f"⚠️ Fallback transcript too short ({char_count} chars, {word_count} words < {min_chars} chars threshold). Treating as empty/insufficient speech."
+                )
+                return None
+
             logger.info(f"✅ Fallback succeeded: {word_count} words extracted")
             return transcript
         else:

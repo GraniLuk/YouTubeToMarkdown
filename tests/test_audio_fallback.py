@@ -69,7 +69,8 @@ class TestExtractTranscriptViaAudio:
         monkeypatch.setattr("yt2md.audio_fallback._download_audio_ytdlp", mock_download)
 
         # Mock _transcribe_whisper_local to return test transcript
-        mock_transcribe = Mock(return_value="This is a test transcript")
+        expected_text = "This is a test transcript that contains enough text to exceed the minimum threshold."
+        mock_transcribe = Mock(return_value=expected_text)
         monkeypatch.setattr(
             "yt2md.audio_fallback._transcribe_whisper_local", mock_transcribe
         )
@@ -78,10 +79,34 @@ class TestExtractTranscriptViaAudio:
             "https://www.youtube.com/watch?v=test123", "en"
         )
 
-        assert result == "This is a test transcript"
+        assert result == expected_text
         assert mock_download.called
         assert mock_transcribe.called
         # Audio file should be cleaned up
+        assert not audio_file.exists()
+
+    def test_short_transcript_ignored(self, monkeypatch, tmp_path):
+        """Test that very short transcripts (< 50 chars) are treated as empty."""
+        monkeypatch.setenv("MAX_AUDIO_SIZE_MB", "100")
+        monkeypatch.setenv("AUDIO_CACHE_DIR", str(tmp_path))
+
+        audio_file = tmp_path / "test_video.mp3"
+        audio_file.write_bytes(b"fake audio data")
+
+        mock_download = Mock(return_value=str(audio_file))
+        monkeypatch.setattr("yt2md.audio_fallback._download_audio_ytdlp", mock_download)
+
+        # 1 character or short text (< 50 chars)
+        mock_transcribe = Mock(return_value=".")
+        monkeypatch.setattr(
+            "yt2md.audio_fallback._transcribe_whisper_local", mock_transcribe
+        )
+
+        result = extract_transcript_via_audio(
+            "https://www.youtube.com/watch?v=test123", "en"
+        )
+
+        assert result is None
         assert not audio_file.exists()
 
     def test_audio_download_failure(self, monkeypatch, tmp_path):

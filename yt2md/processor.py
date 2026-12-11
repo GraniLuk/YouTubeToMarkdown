@@ -8,7 +8,19 @@ from yt2md.config import get_transcript_length_category
 from yt2md.file_operations import save_to_markdown
 from yt2md.instagram import get_instagram_transcript, is_instagram_url
 from yt2md.logger import colored_text, get_logger
-from yt2md.youtube import get_youtube_transcript
+from yt2md.retry_queue import (
+    RETRY_QUEUE_FILENAME,
+    enqueue_retry_item,
+    get_retry_queue_count,
+    load_cached_transcript,
+    remove_retry_item,
+)
+from yt2md.video_index import get_processed_video_ids
+from yt2md.youtube import (
+    extract_video_id,
+    get_last_transcript_failure,
+    get_youtube_transcript,
+)
 
 # Get logger for this module
 logger = get_logger("processor")
@@ -27,6 +39,7 @@ def process_videos(
     force_openrouter: bool = False,
     openrouter_model: str | None = None,
     skip_summarize_shorts: bool = False,
+    use_cached_transcript: bool = False,
 ):
     """
     Process a list of videos, logging progress count in the existing log about processing each video.
@@ -38,10 +51,12 @@ def process_videos(
         force_openrouter: if True, force using OpenRouter for transcript processing
         openrouter_model: override the OpenRouter model name
         skip_summarize_shorts: if True, skip LLM summarization for short videos and create watch note
+        use_cached_transcript: if True, reuse cached transcripts from .retry_transcripts when available
     """
     total = len(videos_to_process)
     start_time = time.time()
     all_results = []
+    failed_count = 0
     # Kindle auto-send counters (per-video immediate sending)
     kindle_sent = 0
     kindle_failed = 0
@@ -79,6 +94,7 @@ def process_videos(
             force_openrouter=force_openrouter,
             openrouter_model=openrouter_model,
             skip_summarize_shorts=skip_summarize_shorts,
+            use_cached_transcript=use_cached_transcript,
         )
         if res:
             all_results.extend(res)
@@ -92,6 +108,8 @@ def process_videos(
                     kindle_failed += failed
                 except Exception as e:  # pragma: no cover
                     logger.error(f"Kindle immediate send error: {e}")
+        else:
+            failed_count += 1
     execution_time = time.time() - start_time
     minutes = int(execution_time // 60)
     seconds = execution_time % 60
@@ -100,6 +118,26 @@ def process_videos(
         logger.info(
             f"Kindle immediate send summary: sent={kindle_sent} failed={kindle_failed}"
         )
+    if total > 0 and (failed_count > 0 or use_cached_transcript):
+        try:
+            pending_retries = get_retry_queue_count()
+            if pending_retries > 0:
+                logger.info(
+                    colored_text(
+                        f"Retry queue ({RETRY_QUEUE_FILENAME}): {pending_retries} video(s) pending. "
+                        "Run 'yt2md --retry' to reprocess without scanning channels.",
+                        colorama.Fore.YELLOW,
+                    )
+                )
+            elif use_cached_transcript:
+                logger.info(
+                    colored_text(
+                        f"Retry queue ({RETRY_QUEUE_FILENAME}) is now empty.",
+                        colorama.Fore.GREEN,
+                    )
+                )
+        except Exception as exc:
+            logger.debug(f"Could not inspect retry queue count: {exc}")
     return all_results
 
 
@@ -120,6 +158,7 @@ def process_video(
     force_openrouter=False,
     openrouter_model=None,
     skip_summarize_shorts=False,
+    use_cached_transcript=False,
 ):
     """
     Process a single video: get transcript, analyze with appropriate LLM based on transcript length, and save to markdown.
@@ -142,6 +181,7 @@ def process_video(
         force_openrouter: If True, force using OpenRouter for transcript processing
         openrouter_model: Override the OpenRouter model name
         skip_summarize_shorts: If True, skip LLM summarization for short videos and create watch note
+        use_cached_transcript: If True, reuse cached transcript from .retry_transcripts when available
 
     Returns:
         list: Paths to the saved file(s) or None if processing failed
@@ -152,31 +192,77 @@ def process_video(
     if ollama_base_url is None:
         ollama_base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 
+    video_id = extract_video_id(video_url)
+    transcript = None
+
     try:
         saved_files = []
 
-        # Get transcript
+        # Get transcript (reuse cached transcript on retry unless --auto-generated forces fresh fetch)
         is_ig = is_instagram_url(video_url)
-        if is_ig:
-            transcript = get_instagram_transcript(
-                video_url, language_code=language_code, prefer_auto_generated=prefer_auto_generated
-            )
-        else:
-            transcript = get_youtube_transcript(
-                video_url, language_code=language_code, prefer_auto_generated=prefer_auto_generated
-            )
+        if use_cached_transcript and not prefer_auto_generated:
+            cached_transcript = load_cached_transcript(video_id or video_url)
+            if cached_transcript:
+                transcript = cached_transcript
+                logger.info(
+                    colored_text(
+                        f"Using cached transcript for {video_id or video_url} (skipping extraction)",
+                        colorama.Fore.CYAN,
+                    )
+                )
+
+        if transcript is None:
+            if is_ig:
+                transcript = get_instagram_transcript(
+                    video_url, language_code=language_code, prefer_auto_generated=prefer_auto_generated
+                )
+            else:
+                transcript = get_youtube_transcript(
+                    video_url, language_code=language_code, prefer_auto_generated=prefer_auto_generated
+                )
 
         if transcript is None:
             # The error has already been logged in extractor
             logger.error(
                 f"Error processing video {video_title}: Transcript extraction failed"
             )
+            failure_info = get_last_transcript_failure(video_id)
+            if failure_info is not None:
+                is_retryable, reason = failure_info
+                if is_retryable:
+                    is_permanently_indexed = False
+                    if video_id:
+                        try:
+                            is_permanently_indexed = video_id in get_processed_video_ids(
+                                skip_verification=False
+                            )
+                        except Exception:
+                            pass
+                    if not is_permanently_indexed:
+                        enqueue_retry_item(
+                            video_url=video_url,
+                            video_title=video_title,
+                            published_date=published_date,
+                            channel_name=author_name,
+                            language_code=language_code,
+                            output_language=output_language,
+                            category=category,
+                            stage="transcript",
+                            error=reason,
+                            transcript=None,
+                            video_id=video_id,
+                        )
+                else:
+                    # Permanent transcript failure - evict from retry queue if previously queued
+                    remove_retry_item(video_id or video_url)
             return None
 
         transcript_length = len(transcript.split())
+        transcript_char_count = len(transcript.strip())
         logger.info(
             colored_text(
-                f"Transcript length: {transcript_length} words", colorama.Fore.CYAN
+                f"Transcript length: {transcript_length} words ({transcript_char_count} characters)",
+                colorama.Fore.CYAN,
             )
         )
 
@@ -190,7 +276,28 @@ def process_video(
         except ValueError:
             min_words_for_summary = 25
 
-        is_too_sparse = transcript_length < min_words_for_summary
+        try:
+            min_chars_for_summary = int(os.getenv("MIN_CHARS_FOR_SUMMARY", "50"))
+        except ValueError:
+            min_chars_for_summary = 50
+
+        # For Instagram: if there was no speech detected, the transcript starts with "[Treść opisu posta]:"
+        # Unless user explicitly configured SUMMARIZE_POST_CAPTION_WITHOUT_SPEECH=true,
+        # we treat Instagram reels without speech as sparse / no speech transcript.
+        allow_caption_summary = os.getenv(
+            "SUMMARIZE_POST_CAPTION_WITHOUT_SPEECH", "false"
+        ).lower() in ("true", "1", "yes")
+        is_no_speech_instagram = (
+            is_ig
+            and not allow_caption_summary
+            and transcript.startswith("[Treść opisu posta]:")
+        )
+
+        is_too_sparse = (
+            transcript_length < min_words_for_summary
+            or transcript_char_count < min_chars_for_summary
+            or is_no_speech_instagram
+        )
 
         if should_skip_shorts_summary or is_too_sparse:
             length_category = get_transcript_length_category(transcript_length, category)
@@ -198,7 +305,7 @@ def process_video(
                 reason = "Sparse / no speech transcript" if is_too_sparse else "Short video"
                 logger.info(
                     colored_text(
-                        f"{reason} detected ({transcript_length} words). Adding directly to vault without LLM summarization.",
+                        f"{reason} detected ({transcript_length} words, {transcript_char_count} characters). Adding directly to vault without LLM summarization.",
                         colorama.Fore.YELLOW,
                     )
                 )
@@ -224,6 +331,7 @@ def process_video(
                 if saved_file_path:
                     logger.debug(f"Saved minimal watch note to: {saved_file_path}")
                     saved_files.append(saved_file_path)
+                    remove_retry_item(video_id or video_url)
 
                 result = []
                 for path in saved_files:
@@ -318,8 +426,23 @@ def process_video(
         if not saved_files:
             logger.warning(
                 f"No notes saved for video: {video_title} (LLM processing yielded no results). "
-                f"Video was NOT added to video index and will be retried on subsequent runs."
+                f"Video was NOT added to video index; saving to {RETRY_QUEUE_FILENAME} with cached transcript."
             )
+            enqueue_retry_item(
+                video_url=video_url,
+                video_title=video_title,
+                published_date=published_date,
+                channel_name=author_name,
+                language_code=language_code,
+                output_language=output_language,
+                category=category,
+                stage="llm",
+                error="LLM processing yielded no results",
+                transcript=transcript,
+                video_id=video_id,
+            )
+        else:
+            remove_retry_item(video_id or video_url)
 
         # Also return approximate word counts for downstream logic (e.g., Kindle auto-send)
         result = []
@@ -347,4 +470,18 @@ def process_video(
         # Log error message without stack trace
         error_msg = str(e).split("!")[0] if "!" in str(e) else str(e)
         logger.error(f"Error processing video {video_title}: {error_msg}")
+        if transcript is not None:
+            enqueue_retry_item(
+                video_url=video_url,
+                video_title=video_title,
+                published_date=published_date,
+                channel_name=author_name,
+                language_code=language_code,
+                output_language=output_language,
+                category=category,
+                stage="llm",
+                error=error_msg,
+                transcript=transcript,
+                video_id=video_id,
+            )
         return None

@@ -102,6 +102,11 @@ def create_parser():
         action="store_true",
         help="Download YouTube video audio, upload to Dropbox, and update podcast RSS feed for AntennaPod",
     )
+    parser.add_argument(
+        "--retry",
+        action="store_true",
+        help="Retry previously failed videos saved in retry_queue.json without scanning channels",
+    )
     return parser
 
 
