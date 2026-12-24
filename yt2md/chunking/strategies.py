@@ -104,16 +104,28 @@ class TokenBudgetChunkingStrategy(ChunkingStrategy):
 
     _BOUNDARY_RE = re.compile(r"(?<=[.!?])\s+|\n{2,}")
 
-    def __init__(self, max_tokens: int = 4000):
+    def __init__(self, max_tokens: int = 4000, balance_chunks: bool = False):
         """
         Initialize the token budget chunking strategy.
 
         Args:
             max_tokens: Maximum estimated tokens per chunk
+            balance_chunks: When True and splitting into multiple chunks, distribute
+                content evenly across the minimum number of chunks to avoid tiny
+                trailing orphan chunks.
         """
         if max_tokens <= 0:
             raise ValueError("max_tokens must be greater than zero")
         self.max_tokens = max_tokens
+        self.balance_chunks = balance_chunks
+
+    @staticmethod
+    def _estimate_from_counts(char_count: int, word_count: int) -> int:
+        if char_count <= 0:
+            return 0
+        char_estimate = (char_count + 3) // 4
+        word_estimate = (word_count * 13 + 9) // 10
+        return max(1, char_estimate, word_estimate)
 
     def chunk_text(self, text: str) -> List[str]:
         """
@@ -125,31 +137,107 @@ class TokenBudgetChunkingStrategy(ChunkingStrategy):
         Returns:
             List[str]: List of text chunks
         """
-        units = self._split_units(text)
+        raw_units = self._split_units(text)
+        if not raw_units:
+            return []
+
+        units: List[str] = []
+        for unit in raw_units:
+            if estimate_token_count(unit) > self.max_tokens:
+                units.extend(self._split_oversized_unit(unit))
+            else:
+                units.append(unit)
+
+        greedy_chunks = self._pack_units_greedy(units)
+        if not self.balance_chunks or len(greedy_chunks) <= 1:
+            return greedy_chunks
+
+        return self._pack_units_balanced(units, len(greedy_chunks), greedy_chunks)
+
+    def _pack_units_greedy(self, units: List[str]) -> List[str]:
         chunks: List[str] = []
         current_units: List[str] = []
+        current_chars = 0
+        current_words = 0
 
         for unit in units:
-            unit_tokens = estimate_token_count(unit)
-            if unit_tokens > self.max_tokens:
-                if current_units:
-                    chunks.append(" ".join(current_units))
-                    current_units = []
-                chunks.extend(self._split_oversized_unit(unit))
-                continue
-
-            candidate_units = [*current_units, unit]
-            candidate = " ".join(candidate_units)
-            if current_units and estimate_token_count(candidate) > self.max_tokens:
+            unit_chars = len(unit)
+            unit_words = len(unit.split())
+            next_chars = current_chars + (1 if current_units else 0) + unit_chars
+            next_words = current_words + unit_words
+            if (
+                current_units
+                and self._estimate_from_counts(next_chars, next_words) > self.max_tokens
+            ):
                 chunks.append(" ".join(current_units))
                 current_units = [unit]
+                current_chars = unit_chars
+                current_words = unit_words
             else:
-                current_units = candidate_units
+                current_units.append(unit)
+                current_chars = next_chars
+                current_words = next_words
 
         if current_units:
             chunks.append(" ".join(current_units))
 
         return chunks
+
+    def _pack_units_balanced(
+        self, units: List[str], num_chunks: int, fallback_chunks: List[str]
+    ) -> List[str]:
+        unit_meta = [(len(u), len(u.split()), estimate_token_count(u)) for u in units]
+        n = len(units)
+        suffix_tokens = [0] * (n + 1)
+        for i in range(n - 1, -1, -1):
+            suffix_tokens[i] = suffix_tokens[i + 1] + unit_meta[i][2]
+
+        chunks: List[str] = []
+        idx = 0
+
+        for chunk_idx in range(num_chunks):
+            remaining_chunks = num_chunks - chunk_idx
+            if remaining_chunks == 1:
+                if idx < n:
+                    chunks.append(" ".join(units[idx:]))
+                break
+
+            ideal_target = suffix_tokens[idx] / remaining_chunks
+            max_end = n - (remaining_chunks - 1)
+            current_units: List[str] = []
+            current_chars = 0
+            current_words = 0
+
+            while idx < max_end:
+                unit = units[idx]
+                u_chars, u_words, _ = unit_meta[idx]
+                next_chars = current_chars + (1 if current_units else 0) + u_chars
+                next_words = current_words + u_words
+                candidate_tokens = self._estimate_from_counts(next_chars, next_words)
+
+                if current_units and candidate_tokens > self.max_tokens:
+                    break
+
+                if current_units:
+                    current_tokens = self._estimate_from_counts(
+                        current_chars, current_words
+                    )
+                    if current_tokens >= ideal_target or abs(
+                        candidate_tokens - ideal_target
+                    ) > abs(current_tokens - ideal_target):
+                        break
+
+                current_units.append(unit)
+                current_chars = next_chars
+                current_words = next_words
+                idx += 1
+
+            if current_units:
+                chunks.append(" ".join(current_units))
+
+        if chunks and all(estimate_token_count(c) <= self.max_tokens for c in chunks):
+            return chunks
+        return fallback_chunks
 
     def _split_units(self, text: str) -> List[str]:
         normalized = text.strip()
@@ -160,17 +248,79 @@ class TokenBudgetChunkingStrategy(ChunkingStrategy):
 
     def _split_oversized_unit(self, unit: str) -> List[str]:
         words = unit.split()
+        greedy_chunks = self._pack_words_greedy(words)
+        if not self.balance_chunks or len(greedy_chunks) <= 1:
+            return greedy_chunks
+
+        num_chunks = len(greedy_chunks)
+        total_tokens = estimate_token_count(unit)
+        target_tokens = total_tokens / num_chunks
+
+        chunks: List[str] = []
+        idx = 0
+        n = len(words)
+
+        for chunk_idx in range(num_chunks):
+            remaining_chunks = num_chunks - chunk_idx
+            if remaining_chunks == 1:
+                if idx < n:
+                    chunks.append(" ".join(words[idx:]))
+                break
+
+            max_end = n - (remaining_chunks - 1)
+            current_words: List[str] = []
+            current_chars = 0
+
+            while idx < max_end:
+                word = words[idx]
+                next_chars = current_chars + (1 if current_words else 0) + len(word)
+                next_word_count = len(current_words) + 1
+                candidate_tokens = self._estimate_from_counts(
+                    next_chars, next_word_count
+                )
+
+                if current_words and candidate_tokens > self.max_tokens:
+                    break
+
+                if current_words:
+                    current_tokens = self._estimate_from_counts(
+                        current_chars, len(current_words)
+                    )
+                    if current_tokens >= target_tokens or abs(
+                        candidate_tokens - target_tokens
+                    ) > abs(current_tokens - target_tokens):
+                        break
+
+                current_words.append(word)
+                current_chars = next_chars
+                idx += 1
+
+            if current_words:
+                chunks.append(" ".join(current_words))
+
+        if chunks and all(estimate_token_count(c) <= self.max_tokens for c in chunks):
+            return chunks
+        return greedy_chunks
+
+    def _pack_words_greedy(self, words: List[str]) -> List[str]:
         chunks: List[str] = []
         current_words: List[str] = []
+        current_chars = 0
 
         for word in words:
-            candidate_words = [*current_words, word]
-            candidate = " ".join(candidate_words)
-            if current_words and estimate_token_count(candidate) > self.max_tokens:
+            next_chars = current_chars + (1 if current_words else 0) + len(word)
+            next_word_count = len(current_words) + 1
+            if (
+                current_words
+                and self._estimate_from_counts(next_chars, next_word_count)
+                > self.max_tokens
+            ):
                 chunks.append(" ".join(current_words))
                 current_words = [word]
+                current_chars = len(word)
             else:
-                current_words = candidate_words
+                current_words.append(word)
+                current_chars = next_chars
 
         if current_words:
             chunks.append(" ".join(current_words))
@@ -205,6 +355,9 @@ class ChunkingStrategyFactory:
             return WordChunkingStrategy(chunk_size=chunk_size)
         elif strategy_name in ("token", "token_budget"):
             max_tokens = kwargs.get("max_tokens", kwargs.get("chunk_size", 4000))
-            return TokenBudgetChunkingStrategy(max_tokens=max_tokens)
+            balance_chunks = bool(kwargs.get("balance_chunks", False))
+            return TokenBudgetChunkingStrategy(
+                max_tokens=max_tokens, balance_chunks=balance_chunks
+            )
         else:
             raise ValueError(f"Unknown chunking strategy: {strategy_type}")

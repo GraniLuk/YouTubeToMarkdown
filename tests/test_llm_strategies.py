@@ -6,7 +6,9 @@ import os
 import unittest
 from unittest.mock import MagicMock, patch
 
-from yt2md.llm_strategies import LLMStrategy, OllamaStrategy
+from google.genai import types
+
+from yt2md.llm_strategies import GeminiStrategy, LLMStrategy, OllamaStrategy
 
 
 class TestLLMStrategy(unittest.TestCase):
@@ -213,6 +215,162 @@ class TestOllamaStrategy(unittest.TestCase):
         self.assertIn("Immediate previous transcript tail", second_prompt)
         self.assertNotIn("first-response-start", second_prompt)
         self.assertIn("first-response-tail", second_prompt)
+
+
+class TestGeminiStrategy(unittest.TestCase):
+    """Test cases for Gemini chunking, continuation context, thinking config, and logging."""
+
+    @staticmethod
+    def _mock_gemini_response(
+        text: str,
+        prompt_tokens: int | None = None,
+        output_tokens: int | None = None,
+        thoughts_tokens: int | None = None,
+    ):
+        response = MagicMock()
+        response.text = text
+        if any(v is not None for v in (prompt_tokens, output_tokens, thoughts_tokens)):
+            usage = MagicMock()
+            usage.prompt_token_count = prompt_tokens
+            usage.candidates_token_count = output_tokens
+            usage.thoughts_token_count = thoughts_tokens
+            response.usage_metadata = usage
+        else:
+            response.usage_metadata = None
+        return response
+
+    def test_gemini_single_chunk_for_8300_word_transcript_by_default(self):
+        """An ~8,300-word transcript should be processed in a single Gemini call by default."""
+        transcript = " ".join(["slowo"] * 8300)
+        mock_client = MagicMock()
+        mock_client.models.generate_content.return_value = self._mock_gemini_response(
+            "DESCRIPTION: Podsumowanie\n# Wynik\nTreść",
+            prompt_tokens=15000,
+            output_tokens=10500,
+            thoughts_tokens=200,
+        )
+
+        with patch.dict(os.environ, {}, clear=True):
+            with patch("yt2md.llm_strategies.get_llm_model_config", return_value={}):
+                with patch("google.genai.Client", return_value=mock_client):
+                    strategy = GeminiStrategy()
+                    text, desc = strategy.analyze_transcript(
+                        transcript,
+                        api_key="test-key",
+                        model_name="gemini-helium",
+                        output_language="Polish",
+                        category="Fitness",
+                    )
+
+        self.assertEqual(mock_client.models.generate_content.call_count, 1)
+        self.assertEqual(desc, "Podsumowanie")
+        self.assertIn("# Wynik", text)
+
+    def test_gemini_env_overrides_chunk_budget_and_max_output_tokens(self):
+        """Gemini strategy should honor GEMINI_CHUNK_TOKENS and GEMINI_MAX_OUTPUT_TOKENS."""
+        transcript = " ".join(
+            f"Sentence {i} covers player stats and match analysis." for i in range(30)
+        )
+        env = {
+            "GEMINI_CHUNK_TOKENS": "80",
+            "GEMINI_MAX_OUTPUT_TOKENS": "32000",
+            "GEMINI_PREVIOUS_CONTEXT_TOKENS": "10",
+            "GEMINI_OVERLAP_TOKENS": "10",
+        }
+        mock_client = MagicMock()
+        mock_client.models.generate_content.side_effect = [
+            self._mock_gemini_response("DESCRIPTION: Desc\nChunk 1 start " + " ".join(f"mid{i}" for i in range(40)) + " chunk1-end"),
+            self._mock_gemini_response("Chunk 2 body"),
+            self._mock_gemini_response("Chunk 3 body"),
+            self._mock_gemini_response("Chunk 4 body"),
+            self._mock_gemini_response("Chunk 5 body"),
+            self._mock_gemini_response("Chunk 6 body"),
+        ]
+
+        with patch.dict(os.environ, env, clear=True):
+            with patch("yt2md.llm_strategies.get_llm_model_config", return_value={}):
+                with patch("google.genai.Client", return_value=mock_client):
+                    strategy = GeminiStrategy()
+                    strategy.analyze_transcript(
+                        transcript,
+                        api_key="test-key",
+                        model_name="gemini-helium",
+                        output_language="Polish",
+                        category="Fitness",
+                    )
+
+        self.assertGreater(mock_client.models.generate_content.call_count, 1)
+        first_call = mock_client.models.generate_content.call_args_list[0].kwargs
+        second_call = mock_client.models.generate_content.call_args_list[1].kwargs
+
+        self.assertEqual(first_call["config"].max_output_tokens, 32000)
+        self.assertIn("Recent formatted output context", second_call["contents"])
+        self.assertIn("Immediate previous transcript tail", second_call["contents"])
+        self.assertIn("chunk1-end", second_call["contents"])
+        self.assertNotIn("Chunk 1 start", second_call["contents"])
+
+    def test_gemini_thinking_level_low_off_and_none(self):
+        """Verify thinking_level mapping: low -> LOW, off -> budget=0, none -> omitted."""
+        cases = [
+            ("low", lambda cfg: cfg.thinking_config is not None and cfg.thinking_config.thinking_level == types.ThinkingLevel.LOW),
+            ("off", lambda cfg: cfg.thinking_config is not None and cfg.thinking_config.thinking_budget == 0),
+            ("none", lambda cfg: cfg.thinking_config is None),
+        ]
+
+        for level_value, check in cases:
+            with self.subTest(thinking_level=level_value):
+                mock_client = MagicMock()
+                mock_client.models.generate_content.return_value = (
+                    self._mock_gemini_response("DESCRIPTION: D\nBody")
+                )
+                with patch.dict(
+                    os.environ, {"GEMINI_THINKING_LEVEL": level_value}, clear=True
+                ):
+                    with patch(
+                        "yt2md.llm_strategies.get_llm_model_config", return_value={}
+                    ):
+                        with patch("google.genai.Client", return_value=mock_client):
+                            strategy = GeminiStrategy()
+                            strategy.analyze_transcript(
+                                "Short transcript text.",
+                                api_key="test-key",
+                                model_name="gemini-helium",
+                            )
+                sent_cfg = mock_client.models.generate_content.call_args.kwargs["config"]
+                self.assertTrue(check(sent_cfg), f"Unexpected thinking_config for {level_value}: {sent_cfg.thinking_config}")
+
+    def test_gemini_logs_plan_and_usage_metadata(self):
+        """Gemini strategy should log chunk count plan and response token usage."""
+        mock_client = MagicMock()
+        mock_client.models.generate_content.return_value = self._mock_gemini_response(
+            "DESCRIPTION: D\nBody",
+            prompt_tokens=1234,
+            output_tokens=567,
+            thoughts_tokens=89,
+        )
+
+        with patch.dict(os.environ, {"GEMINI_THINKING_LEVEL": "low"}, clear=True):
+            with patch("yt2md.llm_strategies.get_llm_model_config", return_value={}):
+                with patch("google.genai.Client", return_value=mock_client):
+                    with patch("yt2md.llm_strategies.logger") as mock_logger:
+                        strategy = GeminiStrategy()
+                        strategy.analyze_transcript(
+                            "Short transcript text.",
+                            api_key="test-key",
+                            model_name="gemini-helium",
+                        )
+
+        info_messages = [
+            call.args[0] for call in mock_logger.info.call_args_list if call.args
+        ]
+        self.assertTrue(
+            any("chunks=1" in msg and "thinking=low" in msg for msg in info_messages),
+            f"Expected processing plan log in {info_messages}",
+        )
+        self.assertTrue(
+            any("in=1234, out=567, thoughts=89" in msg for msg in info_messages),
+            f"Expected usage metadata log in {info_messages}",
+        )
 
 
 class TestConfigEnvResolution(unittest.TestCase):

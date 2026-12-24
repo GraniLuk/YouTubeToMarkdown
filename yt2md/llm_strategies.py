@@ -59,6 +59,12 @@ First, provide a one-sentence description of the content (start with "DESCRIPTIO
 Then, {base_prompt}
 """
 
+GEMINI_DEFAULT_CHUNKING_STRATEGY = "token"
+GEMINI_DEFAULT_CHUNK_TOKENS = 24000
+GEMINI_DEFAULT_PREVIOUS_CONTEXT_TOKENS = 1200
+GEMINI_DEFAULT_OVERLAP_TOKENS = 300
+GEMINI_DEFAULT_MAX_OUTPUT_TOKENS = 60000
+
 OLLAMA_DEFAULT_NUM_CTX = 8192
 OLLAMA_DEFAULT_PREVIOUS_CONTEXT_TOKENS = 700
 OLLAMA_DEFAULT_OVERLAP_TOKENS = 220
@@ -156,6 +162,67 @@ def _build_ollama_continuation_context(
     return "\n\n".join(parts) + "\n"
 
 
+def _build_gemini_continuation_context(
+    *, rolling_context: str, previous_chunk_tail: str
+) -> str:
+    parts = [
+        "The following text is a continuation of the previous transcript chunk. "
+        "Process only the new transcript text while maintaining consistency in "
+        "headings, formatting, and narrative flow with the previous output. "
+        "Do not repeat the context below or start a duplicate introduction."
+    ]
+    if rolling_context:
+        parts.append(f"Recent formatted output context:\n{rolling_context}")
+    if previous_chunk_tail:
+        parts.append(f"Immediate previous transcript tail:\n{previous_chunk_tail}")
+    parts.append("New text to process:")
+    return "\n\n".join(parts) + "\n"
+
+
+def _build_gemini_thinking_config(thinking_level_str: str):
+    """Build Gemini ThinkingConfig from configured level string, or None to use model default."""
+    if not thinking_level_str or thinking_level_str == "none":
+        return None
+    if thinking_level_str in ("off", "0"):
+        return types.ThinkingConfig(thinking_budget=0)
+    thinking_level_attr = thinking_level_str.upper()
+    try:
+        thinking_level = getattr(types.ThinkingLevel, thinking_level_attr)
+        logger.debug(f"Using thinking level: {thinking_level_attr}")
+        return types.ThinkingConfig(thinking_level=thinking_level)
+    except AttributeError:
+        available = [
+            attr
+            for attr in dir(types.ThinkingLevel)
+            if not attr.startswith("_") and attr.isupper()
+        ]
+        logger.warning(
+            f"Unknown thinking level '{thinking_level_str}'. "
+            f"Available: {', '.join(available)}, off, none"
+        )
+        return None
+
+
+def _format_gemini_usage(response) -> str:
+    """Format token usage metadata from a Gemini response for logging."""
+    usage = getattr(response, "usage_metadata", None)
+    if not usage:
+        return ""
+    parts = []
+    prompt_tokens = getattr(usage, "prompt_token_count", None)
+    output_tokens = getattr(usage, "candidates_token_count", None)
+    thoughts_tokens = getattr(usage, "thoughts_token_count", None)
+    if prompt_tokens is not None:
+        parts.append(f"in={prompt_tokens}")
+    if output_tokens is not None:
+        parts.append(f"out={output_tokens}")
+    if thoughts_tokens is not None:
+        parts.append(f"thoughts={thoughts_tokens}")
+    if not parts:
+        return ""
+    return f" (tokens: {', '.join(parts)})"
+
+
 class LLMStrategy(ABC):
     """Abstract base class for LLM processing strategies."""
 
@@ -197,34 +264,53 @@ class GeminiStrategy(LLMStrategy):
         model_name = kwargs.get("model_name")
         output_language = kwargs.get("output_language", "English")
         category = kwargs.get("category", "IT")
-        chunking_strategy = kwargs.get("chunking_strategy", "word")
-        chunk_size = kwargs.get("chunk_size", 8000)
 
-        # Get Gemini config for thinking level
+        # Get Gemini config for chunking, output limits, and thinking level
         gemini_config = get_llm_model_config("gemini", category)
+        chunking_strategy = _string_setting(
+            kwargs.get("chunking_strategy"),
+            os.getenv("GEMINI_CHUNKING_STRATEGY"),
+            gemini_config.get("chunking_strategy"),
+            default=GEMINI_DEFAULT_CHUNKING_STRATEGY,
+        )
+        chunk_size = _positive_int_setting(
+            kwargs.get("chunk_size"),
+            os.getenv("GEMINI_CHUNK_TOKENS"),
+            os.getenv("GEMINI_CHUNK_SIZE"),
+            gemini_config.get("chunk_tokens"),
+            gemini_config.get("chunk_size"),
+            default=GEMINI_DEFAULT_CHUNK_TOKENS,
+        )
+        previous_context_tokens = _positive_int_setting(
+            kwargs.get("previous_context_tokens"),
+            os.getenv("GEMINI_PREVIOUS_CONTEXT_TOKENS"),
+            gemini_config.get("previous_context_tokens"),
+            default=GEMINI_DEFAULT_PREVIOUS_CONTEXT_TOKENS,
+        )
+        overlap_tokens = _positive_int_setting(
+            kwargs.get("overlap_tokens"),
+            os.getenv("GEMINI_OVERLAP_TOKENS"),
+            gemini_config.get("overlap_tokens"),
+            default=GEMINI_DEFAULT_OVERLAP_TOKENS,
+        )
+        max_output_tokens = _positive_int_setting(
+            kwargs.get("max_output_tokens"),
+            os.getenv("GEMINI_MAX_OUTPUT_TOKENS"),
+            gemini_config.get("max_output_tokens"),
+            default=GEMINI_DEFAULT_MAX_OUTPUT_TOKENS,
+        )
         thinking_level_str = _string_setting(
             kwargs.get("thinking_level"),
             os.getenv("GEMINI_THINKING_LEVEL"),
             gemini_config.get("thinking_level"),
             default="none",
         ).lower()
-
-        # Map thinking level string to enum (using getattr for safety)
-        thinking_level = None
-        if thinking_level_str and thinking_level_str != "none":
-            thinking_level_attr = thinking_level_str.upper()
-            try:
-                thinking_level = getattr(types.ThinkingLevel, thinking_level_attr)
-                logger.debug(f"Using thinking level: {thinking_level_attr}")
-            except AttributeError:
-                available = [attr for attr in dir(types.ThinkingLevel) if not attr.startswith('_') and attr.isupper()]
-                logger.warning(
-                    f"Unknown thinking level '{thinking_level_str}'. "
-                    f"Available: {', '.join(available)}"
-                )
+        thinking_config = _build_gemini_thinking_config(thinking_level_str)
 
         logger.debug(
-            f"Using Gemini strategy with model: {model_name}, output language: {output_language}, category: {category}, chunking strategy: {chunking_strategy}, chunk size: {chunk_size}, thinking level: {thinking_level_str}"
+            f"Using Gemini strategy with model: {model_name}, output language: {output_language}, "
+            f"category: {category}, chunking strategy: {chunking_strategy}, chunk size: {chunk_size}, "
+            f"max_output_tokens: {max_output_tokens}, thinking level: {thinking_level_str}"
         )
 
         if not api_key:
@@ -269,12 +355,22 @@ class GeminiStrategy(LLMStrategy):
 
         # Get chunking strategy
         chunker = ChunkingStrategyFactory.get_strategy(
-            chunking_strategy, chunk_size=chunk_size
+            chunking_strategy,
+            chunk_size=chunk_size,
+            max_tokens=chunk_size,
+            balance_chunks=True,
         )
         chunks = chunker.chunk_text(transcript)
 
+        logger.info(
+            f"Gemini processing plan: model={model_name}, chunks={len(chunks)}, "
+            f"strategy={chunking_strategy}, budget={chunk_size}, thinking={thinking_level_str}"
+        )
+
         # Process each chunk
         final_output = []
+        rolling_context = ""
+        previous_chunk_tail = ""
         description = "No description available"
 
         # Get category-specific prompts
@@ -289,12 +385,11 @@ class GeminiStrategy(LLMStrategy):
         first_chunk_prompt = FIRST_CHUNK_TEMPLATE.format(base_prompt=base_prompt)
 
         for i, chunk in enumerate(chunks):
-            # Prepare prompt with context if needed
-            if final_output:
-                context_prompt = (
-                    "The following text is a continuation of the previous transcript chunk. "
-                    "Process it maintaining consistency with the previous output. "
-                    "New text to process:\n"
+            # Prepare prompt with rolling continuation context if needed
+            if i > 0:
+                context_prompt = _build_gemini_continuation_context(
+                    rolling_context=rolling_context,
+                    previous_chunk_tail=previous_chunk_tail,
                 )
             else:
                 context_prompt = ""
@@ -306,15 +401,16 @@ class GeminiStrategy(LLMStrategy):
             full_prompt = f"{context_prompt}{template}\n\n{chunk}"
 
             last_error = None
+            chunk_start = time.time()
             for attempt in range(1, max_retries + 1):
                 try:
-                    # Build generation config - only include thinking_config if thinking_level is set
+                    # Build generation config - only include thinking_config if configured
                     gen_config_params = {
                         "temperature": 0.6,
-                        "max_output_tokens": 60000,
+                        "max_output_tokens": max_output_tokens,
                     }
-                    if thinking_level:
-                        gen_config_params["thinking_config"] = types.ThinkingConfig(thinking_level=thinking_level)
+                    if thinking_config is not None:
+                        gen_config_params["thinking_config"] = thinking_config
                     if hasattr(types, "AutomaticFunctionCallingConfig"):
                         gen_config_params["automatic_function_calling"] = types.AutomaticFunctionCallingConfig(disable=True)
                     else:
@@ -347,10 +443,27 @@ class GeminiStrategy(LLMStrategy):
                     if i == 0 and chunk_description:
                         description = chunk_description
 
+                    rolling_context = clip_text_to_token_budget(
+                        processed_text,
+                        previous_context_tokens,
+                        from_end=True,
+                    )
+                    previous_chunk_tail = clip_text_to_token_budget(
+                        chunk,
+                        overlap_tokens,
+                        from_end=True,
+                    )
                     final_output.append(processed_text)
+                    usage_str = _format_gemini_usage(response)
+                    elapsed = time.time() - chunk_start
                     if attempt > 1:
                         logger.info(
-                            f"Gemini chunk {i + 1}/{len(chunks)} succeeded after {attempt} attempts"
+                            f"Gemini chunk {i + 1}/{len(chunks)} succeeded after {attempt} attempts "
+                            f"in {elapsed:.2f}s{usage_str}"
+                        )
+                    else:
+                        logger.info(
+                            f"Gemini chunk {i + 1}/{len(chunks)} completed in {elapsed:.2f}s{usage_str}"
                         )
                     break
                 except Exception as e:  # noqa: BLE001
