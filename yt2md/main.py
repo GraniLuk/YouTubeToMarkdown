@@ -43,7 +43,9 @@ if not perplexity_api_key:
     )
 
 # Load Ollama configuration from environment variables
-ollama_model = os.getenv("OLLAMA_MODEL", "gemma4:26b")
+# Leave ollama_model as None by default so per-language overrides (e.g. OLLAMA_MODEL_PL)
+# are resolved per video inside process_video / analyze_transcript_by_length.
+ollama_model = None
 ollama_base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 
 

@@ -1,6 +1,10 @@
 import os
 
-from yt2md.config import get_llm_model_config, get_llm_strategy_for_transcript
+from yt2md.config import (
+    get_llm_model_config,
+    get_llm_strategy_for_transcript,
+    resolve_ollama_model,
+)
 from yt2md.llm_strategies import LLMFactory
 from yt2md.logger import get_logger
 
@@ -116,8 +120,10 @@ def analyze_transcript_with_ollama(
             # Get model config for this category
             ollama_config = get_llm_model_config("ollama", category)
             if not model_name:
-                model_name = ollama_config.get(
-                    "model_name", os.getenv("OLLAMA_MODEL", "gemma4:26b")
+                model_name = resolve_ollama_model(
+                    output_language=output_language,
+                    category=category,
+                    ollama_config=ollama_config,
                 )
             if not host:
                 host = ollama_config.get(
@@ -230,9 +236,10 @@ def analyze_transcript_by_length(
                     or config.get("fallback_model", "gemini-3.5-flash")
                 )
         elif provider == "ollama":
-            return (
-                os.getenv("OLLAMA_MODEL")
-                or config.get("model_name", "gemma4:26b")
+            return resolve_ollama_model(
+                output_language=output_language,
+                category=category,
+                ollama_config=config,
             )
         elif provider == "openrouter":
             return (
@@ -250,14 +257,11 @@ def analyze_transcript_by_length(
 
     # Ollama configuration
     ollama_config_from_file = get_llm_model_config("ollama", category)
-    effective_ollama_model = (
-        ollama_model
-        or os.getenv("OLLAMA_MODEL")
-        or (
-            ollama_config_from_file.get("model_name")
-            if ollama_config_from_file
-            else "gemma4:26b"
-        )
+    effective_ollama_model = resolve_ollama_model(
+        output_language=output_language,
+        category=category,
+        explicit_model=ollama_model,
+        ollama_config=ollama_config_from_file,
     )
     effective_ollama_base_url = (
         ollama_base_url

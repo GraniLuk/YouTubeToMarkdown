@@ -18,7 +18,7 @@ from yt2md.chunking import (
     clip_text_to_token_budget,
     estimate_token_count,
 )
-from yt2md.config import get_llm_model_config
+from yt2md.config import get_llm_model_config, resolve_ollama_model
 from yt2md.logger import get_logger
 
 logger = get_logger("llm_strategies")
@@ -68,9 +68,10 @@ GEMINI_DEFAULT_MAX_OUTPUT_TOKENS = 60000
 OLLAMA_DEFAULT_NUM_CTX = 8192
 OLLAMA_DEFAULT_PREVIOUS_CONTEXT_TOKENS = 700
 OLLAMA_DEFAULT_OVERLAP_TOKENS = 220
-OLLAMA_DEFAULT_TEMPERATURE = 1.0
+OLLAMA_DEFAULT_TEMPERATURE = 0.3
 OLLAMA_DEFAULT_TOP_P = 0.95
 OLLAMA_DEFAULT_TOP_K = 64
+OLLAMA_DEFAULT_THINK = False
 OLLAMA_SYSTEM_PROMPT = (
     "You are a precise transcript formatter. Return only the requested Markdown "
     "output. Do not include analysis, hidden thinking, or notes about your process."
@@ -108,6 +109,42 @@ def _string_setting(*values, default: str) -> str:
         if value not in (None, ""):
             return str(value)
     return default
+
+
+def _ollama_think_setting(*values, default: bool | str | None = OLLAMA_DEFAULT_THINK) -> bool | str | None:
+    """Resolve Ollama /api/chat `think` setting.
+
+    Supports:
+    - bool (True / False)
+    - string booleans ('true', '1', 'yes', 'on' / 'false', '0', 'no', 'off')
+    - reasoning effort levels ('low', 'medium', 'high')
+    - 'none' / 'omit' to omit the `think` key from the payload entirely
+    """
+    for value in values:
+        if value in (None, ""):
+            continue
+        if isinstance(value, bool):
+            return value
+        normalized = str(value).strip().lower()
+        if normalized in ("none", "omit", "default"):
+            return None
+        if normalized in ("true", "1", "yes", "on"):
+            return True
+        if normalized in ("false", "0", "no", "off"):
+            return False
+        if normalized in ("low", "medium", "high"):
+            return normalized
+    return default
+
+
+def _is_unsupported_think_error(response: requests.Response | None) -> bool:
+    """Return True when Ollama rejects the `think` parameter for a non-thinking model."""
+    if response is None or response.status_code != 400:
+        return False
+    body = (response.text or "").lower()
+    return "think" in body and (
+        "does not support" in body or "not supported" in body or "unsupported" in body
+    )
 
 
 def _calculate_ollama_chunk_budget(
@@ -648,11 +685,11 @@ class OllamaStrategy(LLMStrategy):
         output_language = kwargs.get("output_language", "English")
         category = kwargs.get("category", "IT")
         ollama_config = get_llm_model_config("ollama", category)
-        model_name = _string_setting(
-            kwargs.get("model_name"),
-            os.getenv("OLLAMA_MODEL"),
-            ollama_config.get("model_name"),
-            default="gemma4:26b",
+        model_name = resolve_ollama_model(
+            output_language=output_language,
+            category=category,
+            explicit_model=kwargs.get("model_name"),
+            ollama_config=ollama_config,
         )
         chunking_strategy = _string_setting(
             kwargs.get("chunking_strategy"),
@@ -660,7 +697,12 @@ class OllamaStrategy(LLMStrategy):
             ollama_config.get("chunking_strategy"),
             default="token",
         )
-        model_key = model_name.lower()
+        think = _ollama_think_setting(
+            kwargs.get("think"),
+            os.getenv("OLLAMA_THINK"),
+            ollama_config.get("think"),
+            default=OLLAMA_DEFAULT_THINK,
+        )
 
         num_ctx = _positive_int_setting(
             kwargs.get("num_ctx"),
@@ -805,14 +847,16 @@ class OllamaStrategy(LLMStrategy):
         previous_chunk_tail = ""
         description = "No description available"
 
-        url = f"{base_url}/api/generate"
+        url = f"{base_url.rstrip('/')}/api/chat"
         if len(chunks) > 1:
             print(
                 f"Transcript is too long, splitting into {len(chunks)} chunks for processing."
             )
         logger.info(
-            f"Ollama context: num_ctx={num_ctx}, chunk_budget~{chunk_token_budget} tokens, chunks={len(chunks)}"
+            f"Ollama context: model={model_name}, num_ctx={num_ctx}, "
+            f"chunk_budget~{chunk_token_budget} tokens, chunks={len(chunks)}, think={think}"
         )
+        think_supported = True
         for i, chunk in enumerate(chunks):
             # Prepare prompt with context if needed
             if rolling_context or previous_chunk_tail:
@@ -829,41 +873,44 @@ class OllamaStrategy(LLMStrategy):
             # Create full prompt
             full_prompt = f"{template}\n\n{context_prompt}{chunk}"
 
-            # Advanced configuration for Gemma 4 models
-            if "gemma4" in model_key:
-                data = {
-                    "model": model_name,
-                    "prompt": full_prompt,
-                    "system": system_prompt,
-                    "stream": False,
-                    "options": {
-                        "num_ctx": num_ctx,
-                        "temperature": temperature,
-                        "top_p": top_p,
-                        "top_k": top_k,
-                    },
-                }
-            else:
-                data = {
-                    "model": model_name,
-                    "prompt": full_prompt,
-                    "system": system_prompt,
-                    "stream": False,
-                    "options": {
-                        "num_ctx": num_ctx,
-                        "temperature": temperature,
-                        "top_p": top_p,
-                        "top_k": top_k,
-                    },
-                }
+            messages = []
+            if system_prompt:
+                messages.append({"role": "system", "content": system_prompt})
+            messages.append({"role": "user", "content": full_prompt})
+
+            data = {
+                "model": model_name,
+                "messages": messages,
+                "stream": False,
+                "options": {
+                    "num_ctx": num_ctx,
+                    "temperature": temperature,
+                    "top_p": top_p,
+                    "top_k": top_k,
+                },
+            }
+            if think is not None and think_supported:
+                data["think"] = think
 
             for attempt in range(max_retries):
                 try:
                     response = requests.post(url, json=data)
+                    if "think" in data and _is_unsupported_think_error(response):
+                        logger.info(
+                            f"Ollama model '{model_name}' does not support 'think' parameter; "
+                            "retrying without 'think'."
+                        )
+                        think_supported = False
+                        retry_data = {k: v for k, v in data.items() if k != "think"}
+                        response = requests.post(url, json=retry_data)
                     response.raise_for_status()
 
                     result = response.json()
-                    text = result.get("response", "")
+                    message = result.get("message")
+                    if isinstance(message, dict):
+                        text = message.get("content", "")
+                    else:
+                        text = result.get("response", "")
 
                     # Process the response text
                     processed_text, chunk_description = self.process_model_response(

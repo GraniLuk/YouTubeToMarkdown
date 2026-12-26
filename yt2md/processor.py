@@ -4,7 +4,7 @@ import time
 import colorama
 
 from yt2md.AI import analyze_transcript_by_length
-from yt2md.config import get_transcript_length_category
+from yt2md.config import get_transcript_length_category, resolve_ollama_model
 from yt2md.file_operations import save_to_markdown
 from yt2md.instagram import get_instagram_transcript, is_instagram_url
 from yt2md.logger import colored_text, get_logger
@@ -186,9 +186,12 @@ def process_video(
     Returns:
         list: Paths to the saved file(s) or None if processing failed
     """
-    # Use environment variables if parameters are not provided
+    # Use environment variables / language-aware config if parameters are not provided
     if ollama_model is None:
-        ollama_model = os.getenv("OLLAMA_MODEL", "gemma4:26b")
+        ollama_model = resolve_ollama_model(
+            output_language=output_language,
+            category=category,
+        )
     if ollama_base_url is None:
         ollama_base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 

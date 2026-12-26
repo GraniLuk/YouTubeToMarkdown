@@ -81,15 +81,16 @@ class TestOllamaStrategy(unittest.TestCase):
     """Test cases for Ollama-specific request and context behavior."""
 
     @staticmethod
-    def _mock_ollama_response(content: str):
+    def _mock_ollama_response(content: str, status_code: int = 200, text: str = ""):
         response = MagicMock()
-        response.status_code = 200
-        response.json.return_value = {"response": content}
+        response.status_code = status_code
+        response.text = text
+        response.json.return_value = {"message": {"role": "assistant", "content": content}}
         response.raise_for_status = MagicMock()
         return response
 
-    def test_ollama_sends_explicit_num_ctx_option(self):
-        """Ollama payload should include the configured context window."""
+    def test_ollama_uses_chat_endpoint_with_num_ctx_and_think_false_by_default(self):
+        """Ollama payload should call /api/chat, include num_ctx, messages, and think=False by default."""
         with patch.dict(os.environ, {"OLLAMA_NUM_CTX": "4096"}, clear=True):
             with patch("yt2md.llm_strategies.get_llm_model_config", return_value={}):
                 with patch("yt2md.llm_strategies.requests.post") as mock_post:
@@ -110,9 +111,116 @@ class TestOllamaStrategy(unittest.TestCase):
         self.assertEqual(text, "Processed content")
         self.assertEqual(description, "Demo")
 
+        called_url = mock_post.call_args[0][0]
+        self.assertEqual(called_url, "http://localhost:11434/api/chat")
+
         payload = mock_post.call_args[1]["json"]
         self.assertEqual(payload["options"]["num_ctx"], 4096)
-        self.assertIn("Return only the requested Markdown output", payload["system"])
+        self.assertEqual(payload["options"]["temperature"], 0.3)
+        self.assertIs(payload["think"], False)
+        self.assertEqual(payload["messages"][0]["role"], "system")
+        self.assertIn(
+            "Return only the requested Markdown output", payload["messages"][0]["content"]
+        )
+        self.assertEqual(payload["messages"][1]["role"], "user")
+        self.assertIn("short transcript", payload["messages"][1]["content"])
+
+    def test_ollama_think_option_configuration(self):
+        """Verify OLLAMA_THINK supports true, false, level strings, and none (omit)."""
+        cases = [
+            ("true", True),
+            ("false", False),
+            ("low", "low"),
+            ("none", None),
+        ]
+        for env_val, expected in cases:
+            with self.subTest(OLLAMA_THINK=env_val):
+                with patch.dict(os.environ, {"OLLAMA_THINK": env_val}, clear=True):
+                    with patch("yt2md.llm_strategies.get_llm_model_config", return_value={}):
+                        with patch("yt2md.llm_strategies.requests.post") as mock_post:
+                            mock_post.return_value = self._mock_ollama_response(
+                                "DESCRIPTION: Demo\nBody"
+                            )
+                            strategy = OllamaStrategy()
+                            strategy.analyze_transcript(
+                                "short transcript",
+                                model_name="gemma4:12b",
+                                base_url="http://localhost:11434",
+                                max_retries=1,
+                            )
+                payload = mock_post.call_args[1]["json"]
+                if expected is None:
+                    self.assertNotIn("think", payload)
+                else:
+                    self.assertEqual(payload["think"], expected)
+
+    def test_ollama_retries_without_think_when_model_does_not_support_thinking(self):
+        """If Ollama returns 400 'does not support thinking', retry without `think` and remember it."""
+        unsupported_resp = self._mock_ollama_response(
+            "", status_code=400, text='{"error":"registry.ollama.ai/library/model does not support thinking"}'
+        )
+        ok_resp_1 = self._mock_ollama_response("DESCRIPTION: Demo\nFirst chunk")
+        ok_resp_2 = self._mock_ollama_response("Second chunk")
+
+        transcript = (
+            "Alpha beta gamma delta epsilon zeta eta theta. "
+            "Iota kappa lambda mu nu xi omicron pi. "
+            "Rho sigma tau upsilon phi chi psi omega."
+        )
+        with patch.dict(os.environ, {}, clear=True):
+            with patch("yt2md.llm_strategies.get_llm_model_config", return_value={}):
+                with patch("yt2md.llm_strategies.requests.post") as mock_post:
+                    mock_post.side_effect = [unsupported_resp, ok_resp_1, ok_resp_2, ok_resp_2]
+
+                    strategy = OllamaStrategy()
+                    text, desc = strategy.analyze_transcript(
+                        transcript,
+                        model_name="SpeakLeash/bielik-11b-v3.2-instruct",
+                        base_url="http://localhost:11434",
+                        output_language="Polish",
+                        max_retries=1,
+                        num_ctx=4096,
+                        chunk_size=20,
+                    )
+
+        self.assertEqual(desc, "Demo")
+        self.assertIn("First chunk", text)
+        # First call had think=False, retry call omitted think, and later chunks also omitted think
+        self.assertIn("think", mock_post.call_args_list[0][1]["json"])
+        self.assertNotIn("think", mock_post.call_args_list[1][1]["json"])
+        self.assertNotIn("think", mock_post.call_args_list[2][1]["json"])
+
+    def test_ollama_selects_model_by_language(self):
+        """OLLAMA_MODEL_PL should be used for Polish and OLLAMA_MODEL for other languages."""
+        env = {
+            "OLLAMA_MODEL": "gemma4:12b",
+            "OLLAMA_MODEL_PL": "SpeakLeash/bielik-11b-v3.2-instruct",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            with patch("yt2md.llm_strategies.get_llm_model_config", return_value={}):
+                with patch("yt2md.llm_strategies.requests.post") as mock_post:
+                    mock_post.return_value = self._mock_ollama_response(
+                        "DESCRIPTION: Demo\nBody"
+                    )
+                    strategy = OllamaStrategy()
+                    strategy.analyze_transcript(
+                        "tekst po polsku",
+                        output_language="Polish",
+                        base_url="http://localhost:11434",
+                        max_retries=1,
+                    )
+                    pl_payload = mock_post.call_args[1]["json"]
+
+                    strategy.analyze_transcript(
+                        "text in english",
+                        output_language="English",
+                        base_url="http://localhost:11434",
+                        max_retries=1,
+                    )
+                    en_payload = mock_post.call_args[1]["json"]
+
+        self.assertEqual(pl_payload["model"], "SpeakLeash/bielik-11b-v3.2-instruct")
+        self.assertEqual(en_payload["model"], "gemma4:12b")
 
     def test_ollama_env_overrides_config_for_machine_tuning(self):
         """Machine-specific env values should beat shared config defaults."""
@@ -161,7 +269,8 @@ class TestOllamaStrategy(unittest.TestCase):
 
         self.assertGreater(mock_post.call_count, 1)
         payload = mock_post.call_args_list[0][1]["json"]
-        self.assertEqual(payload["system"], "local machine system prompt")
+        self.assertEqual(payload["messages"][0]["role"], "system")
+        self.assertEqual(payload["messages"][0]["content"], "local machine system prompt")
         self.assertEqual(payload["options"]["num_ctx"], 6144)
         self.assertEqual(payload["options"]["temperature"], 0.2)
         self.assertEqual(payload["options"]["top_p"], 0.8)
@@ -209,7 +318,7 @@ class TestOllamaStrategy(unittest.TestCase):
 
         self.assertGreater(mock_post.call_count, 1)
         second_payload = mock_post.call_args_list[1][1]["json"]
-        second_prompt = second_payload["prompt"]
+        second_prompt = second_payload["messages"][1]["content"]
 
         self.assertIn("Recent formatted output context", second_prompt)
         self.assertIn("Immediate previous transcript tail", second_prompt)
@@ -436,6 +545,57 @@ class TestConfigEnvResolution(unittest.TestCase):
                 long_strategy = get_llm_strategy_for_transcript(long_words, "IT")
                 self.assertEqual(long_strategy["primary"]["provider"], "gemini")
                 self.assertEqual(long_strategy["fallback"]["provider"], "openrouter")
+
+    def test_resolve_ollama_model_by_language_and_precedence(self):
+        """resolve_ollama_model should pick OLLAMA_MODEL_PL for Polish, fallback to OLLAMA_MODEL, and honor overrides."""
+        from yt2md.config import resolve_ollama_model
+
+        env = {
+            "OLLAMA_MODEL": "gemma4:12b",
+            "OLLAMA_MODEL_PL": "SpeakLeash/bielik-11b-v3.2-instruct",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            with patch("yt2md.config._load_config", return_value={}):
+                self.assertEqual(
+                    resolve_ollama_model(output_language="Polish"),
+                    "SpeakLeash/bielik-11b-v3.2-instruct",
+                )
+                self.assertEqual(
+                    resolve_ollama_model(output_language="pl-PL"),
+                    "SpeakLeash/bielik-11b-v3.2-instruct",
+                )
+                self.assertEqual(
+                    resolve_ollama_model(output_language="English"),
+                    "gemma4:12b",
+                )
+                self.assertEqual(
+                    resolve_ollama_model(
+                        output_language="Polish", explicit_model="custom:model"
+                    ),
+                    "custom:model",
+                )
+
+        # Config models_by_language fallback when env var is not set
+        cfg = {
+            "model_name": "gemma4:12b",
+            "models_by_language": {
+                "pl": "SpeakLeash/bielik-11b-v3.2-instruct",
+                "en": "qwen3.5:9b",
+            },
+        }
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(
+                resolve_ollama_model(output_language="Polish", ollama_config=cfg),
+                "SpeakLeash/bielik-11b-v3.2-instruct",
+            )
+            self.assertEqual(
+                resolve_ollama_model(output_language="English", ollama_config=cfg),
+                "qwen3.5:9b",
+            )
+            self.assertEqual(
+                resolve_ollama_model(output_language="German", ollama_config=cfg),
+                "gemma4:12b",
+            )
 
 
 if __name__ == "__main__":

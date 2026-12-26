@@ -48,6 +48,84 @@ DEFAULT_STRATEGY_BY_LENGTH = {
 }
 
 
+DEFAULT_OLLAMA_MODEL = "gemma4:26b"
+
+_LANGUAGE_ALIASES = {
+    "polish": "pl",
+    "polski": "pl",
+    "pl": "pl",
+    "english": "en",
+    "angielski": "en",
+    "en": "en",
+    "german": "de",
+    "deutsch": "de",
+    "de": "de",
+    "spanish": "es",
+    "es": "es",
+    "french": "fr",
+    "fr": "fr",
+}
+
+
+def normalize_language_code(language: str | None) -> str:
+    """Normalize a language name or locale code (e.g. 'Polish', 'pl-PL') to a short code like 'pl'."""
+    if not language:
+        return ""
+    cleaned = str(language).strip().lower()
+    if cleaned in _LANGUAGE_ALIASES:
+        return _LANGUAGE_ALIASES[cleaned]
+    base = cleaned.replace("_", "-").split("-", 1)[0]
+    return _LANGUAGE_ALIASES.get(base, base)
+
+
+def resolve_ollama_model(
+    output_language: str | None = None,
+    category: str | None = None,
+    explicit_model: str | None = None,
+    ollama_config: Dict[str, Any] | None = None,
+) -> str:
+    """Resolve the Ollama model name, supporting language-specific overrides.
+
+    Resolution priority:
+    1. Explicit model override (non-empty explicit_model)
+    2. Language-specific env var (e.g. OLLAMA_MODEL_PL for Polish)
+    3. Language-specific config in channels.yaml (models_by_language or model_name_<lang>)
+    4. General env var (OLLAMA_MODEL)
+    5. General config (model_name)
+    6. Default fallback model
+    """
+    if explicit_model not in (None, ""):
+        return str(explicit_model)
+
+    cfg = ollama_config if ollama_config is not None else get_llm_model_config("ollama", category)
+    lang_code = normalize_language_code(output_language)
+
+    if lang_code:
+        env_lang_model = os.getenv(f"OLLAMA_MODEL_{lang_code.upper()}")
+        if env_lang_model not in (None, ""):
+            return str(env_lang_model)
+
+        models_by_language = cfg.get("models_by_language")
+        if isinstance(models_by_language, dict):
+            raw_lang = str(output_language).strip().lower() if output_language else ""
+            for key, value in models_by_language.items():
+                if value in (None, ""):
+                    continue
+                norm_key = normalize_language_code(str(key))
+                if norm_key == lang_code or str(key).strip().lower() == raw_lang:
+                    return str(value)
+
+        cfg_lang_model = cfg.get(f"model_name_{lang_code}")
+        if cfg_lang_model not in (None, ""):
+            return str(cfg_lang_model)
+
+    return _string_setting(
+        os.getenv("OLLAMA_MODEL"),
+        cfg.get("model_name"),
+        default=DEFAULT_OLLAMA_MODEL,
+    )
+
+
 def _string_setting(*values, default: str) -> str:
     """Return the first non-empty string from the provided values."""
     for value in values:
@@ -239,11 +317,19 @@ def get_default_model_configs() -> Dict[str, Dict[str, Any]]:
         "ollama": {
             "model_name": _string_setting(
                 os.getenv("OLLAMA_MODEL"),
-                default="gemma4:26b",
+                default=DEFAULT_OLLAMA_MODEL,
+            ),
+            "model_name_pl": _string_setting(
+                os.getenv("OLLAMA_MODEL_PL"),
+                default="",
             ),
             "base_url": _string_setting(
                 os.getenv("OLLAMA_BASE_URL"),
                 default="http://localhost:11434",
+            ),
+            "think": _string_setting(
+                os.getenv("OLLAMA_THINK"),
+                default="false",
             ),
         },
         "openrouter": {
